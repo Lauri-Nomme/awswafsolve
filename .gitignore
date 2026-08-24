@@ -1,0 +1,6 @@
+node_modules/
+profile/
+*.log
+challenge.html
+challenge.js
+fresh_session.json
