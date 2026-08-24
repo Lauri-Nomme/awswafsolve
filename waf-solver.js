@@ -10,6 +10,32 @@ const { webcrypto } = require('crypto');
 const PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+const nativeLooking = new WeakSet();
+const origFnToString = Function.prototype.toString;
+Function.prototype.toString = function () {
+  if (nativeLooking.has(this)) {
+    return `function ${this.name || ''}() { [native code] }`;
+  }
+  return origFnToString.call(this);
+};
+function markNative(fn, name) {
+  if (typeof fn === 'function') {
+    if (name) Object.defineProperty(fn, 'name', { value: name, configurable: true });
+    nativeLooking.add(fn);
+  }
+  return fn;
+}
+function markClassNative(cls) {
+  markNative(cls, cls.name);
+  for (const k of Object.getOwnPropertyNames(cls.prototype)) {
+    if (k === 'constructor') continue;
+    const d = Object.getOwnPropertyDescriptor(cls.prototype, k);
+    if (d && typeof d.value === 'function') markNative(d.value, k);
+    if (d && d.get) markNative(d.get, 'get ' + k);
+    if (d && d.set) markNative(d.set, 'set ' + k);
+  }
+}
+
 function httpRequest(urlStr, { method = 'GET', headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -461,24 +487,29 @@ function buildEnvironment(pageUrl, ua, log) {
     if (!s) { s = { entries: [], overrides: {} }; fdSlots.set(obj, s); }
     return s;
   }
+  function ensureEntries(t) {
+    if (!Array.isArray(t._entries)) t._entries = [];
+    return t._entries;
+  }
   const FD_DEFAULTS = {
     append(name, value, filename) {
-      this._entries.push([String(name), value, filename]);
+      ensureEntries(this).push([String(name), value, filename]);
       log('FormData.append:', String(name), typeof value);
     },
     set(name, value, filename) {
       name = String(name);
-      this._entries = this._entries.filter(e => e[0] !== name);
+      const e = ensureEntries(this);
+      this._entries = e.filter(x => x[0] !== name);
       this._entries.push([name, value, filename]);
     },
-    get(name) { const e = this._entries.find(e => e[0] === String(name)); return e ? e[1] : null; },
-    getAll(name) { return this._entries.filter(e => e[0] === String(name)).map(e => e[1]); },
-    has(name) { return this._entries.some(e => e[0] === String(name)); },
-    delete(name) { this._entries = this._entries.filter(e => e[0] !== String(name)); },
-    forEach(cb, thisArg) { this._entries.forEach(([n, v]) => cb.call(thisArg, v, n, this)); },
-    *entries() { yield* this._entries.map(e => [e[0], e[1]]); },
-    *keys() { yield* this._entries.map(e => e[0]); },
-    *values() { yield* this._entries.map(e => e[1]); },
+    get(name) { const e = ensureEntries(this).find(e => e[0] === String(name)); return e ? e[1] : null; },
+    getAll(name) { return ensureEntries(this).filter(e => e[0] === String(name)).map(e => e[1]); },
+    has(name) { return ensureEntries(this).some(e => e[0] === String(name)); },
+    delete(name) { this._entries = ensureEntries(this).filter(e => e[0] !== String(name)); },
+    forEach(cb, thisArg) { ensureEntries(this).forEach(([n, v]) => cb.call(thisArg, v, n, this)); },
+    *entries() { yield* ensureEntries(this).map(e => [e[0], e[1]]); },
+    *keys() { yield* ensureEntries(this).map(e => e[0]); },
+    *values() { yield* ensureEntries(this).map(e => e[1]); },
   };
   class SandboxFormData {
     constructor() {
@@ -527,8 +558,15 @@ function buildEnvironment(pageUrl, ua, log) {
     for (const p of parts || []) {
       if (typeof p === 'string') { descs.push('str:' + JSON.stringify(p.slice(0, 40))); bufs.push(Buffer.from(p, 'utf8')); }
       else if (typeof p === 'function') { descs.push('fn:' + String(p).slice(0, 60)); bufs.push(Buffer.from(String(p), 'utf8')); }
-      else if (p instanceof ArrayBuffer) { descs.push('arraybuffer:' + p.byteLength); bufs.push(Buffer.from(p)); }
-      else if (ArrayBuffer.isView(p)) { descs.push('view:' + p.byteLength); bufs.push(Buffer.from(p.buffer, p.byteOffset, p.byteLength)); }
+      else if (p && typeof p === 'object' && typeof p.byteLength === 'number' && !p._buf) {
+        if (p.buffer && typeof p.buffer.byteLength === 'number') {
+          descs.push('view:' + p.byteLength);
+          bufs.push(Buffer.from(p.buffer, p.byteOffset ?? 0, p.byteLength));
+        } else {
+          descs.push('arraybuffer:' + p.byteLength);
+          bufs.push(Buffer.from(p));
+        }
+      }
       else if (p && p._buf) { descs.push('blob:' + p.size); bufs.push(p._buf); }
       else { descs.push('other:' + String(p).slice(0, 20)); bufs.push(Buffer.from(String(p), 'utf8')); }
     }
@@ -536,6 +574,9 @@ function buildEnvironment(pageUrl, ua, log) {
     this._text = this._buf.toString('utf8');
     this.size = this._buf.length;
     this.type = (opts && opts.type) || '';
+    if (descs.some(d => d.startsWith('arraybuffer'))) {
+      log('BINARY BLOB FULL STACK:\n' + (new Error().stack || ''));
+    }
     log('new Blob(', descs.join(' , ').slice(0, 200), ') type=', this.type, 'size=', this.size);
   }
   SandboxBlob.prototype.text = function () { return Promise.resolve(this._buf.toString('utf8')); };
@@ -684,6 +725,11 @@ function buildEnvironment(pageUrl, ua, log) {
   }
 
   class FakeURL extends URL {}
+  markClassNative(SandboxFormData);
+  markClassNative(SandboxBlob);
+  markClassNative(SandboxFileReader);
+  markClassNative(SandboxWorker);
+  markNative(FakeURL, 'URL');
   FakeURL.createObjectURL = blob => {
     const id = 'wafblob' + (++blobSeq);
     let text;
@@ -695,6 +741,8 @@ function buildEnvironment(pageUrl, ua, log) {
     }
     const srcId = blob && blob._text !== undefined ? id : id + ':raw';
     blobSources.set(id, text);
+    log('createObjectURL ->', id, 'len=', text.length,
+      'from:', (new Error().stack || '').split('\n').slice(2, 4).map(s => s.trim().slice(0, 80)).join(' | '));
     return `blob:${origin}/${id}`;
   };
   FakeURL.revokeObjectURL = () => {};
@@ -752,7 +800,14 @@ function buildEnvironment(pageUrl, ua, log) {
     document,
     XMLHttpRequest: xhrFactory(),
     WebSocket: function () { this.close = () => {}; this.send = () => {}; Object.defineProperty(this, 'readyState', { value: 0 }); },
+    chrome: {
+      app: { isInstalled: false, InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' }, RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' }, getDetails: () => null, getIsInstalled: () => false, installState: () => 'not_installed', runningState: () => 'cannot_run' },
+      runtime: { OnInstalledReason: {}, OnRestartRequiredReason: {}, PlatformArch: {}, PlatformNaclArch: {}, PlatformOs: {}, RequestUpdateCheckStatus: {}, connect: () => ({ disconnect() {}, onMessage: { addListener() {} }, postMessage() {} }), sendMessage: () => {}, id: undefined },
+      csi: () => ({}), loadTimes: () => ({}),
+    },
     Worker: SandboxWorker,
+    SharedWorker: function () {},
+    BroadcastChannel: function () { this.postMessage = () => {}; this.close = () => {}; this.onmessage = null; this.addEventListener = () => {}; },
     Blob: SandboxBlob,
     URL: FakeURL,
     ServiceWorker: function () {},
@@ -771,7 +826,6 @@ function buildEnvironment(pageUrl, ua, log) {
     },
     FormData: SandboxFormData,
     FileReader: SandboxFileReader,
-    FormData: function () { this.append = () => {}; },
     DOMParser: function () { this.parseFromString = () => makeElement('#doc'); },
     CustomEvent: function (type) { this.type = type; },
     Event: function (type) { this.type = type; },
@@ -807,6 +861,25 @@ function buildEnvironment(pageUrl, ua, log) {
   sandbox.addEventListener = addListener(winListeners);
   sandbox.removeEventListener = removeListener(winListeners);
   sandbox.dispatchEvent = () => true;
+
+  const NativeObject = Object;
+  const patchedCreate = function (proto, descriptors) {
+    if (proto === SandboxFormData.prototype) {
+      log('Object.create(FormData.prototype) intercepted -> real instance');
+      const inst = new SandboxFormData();
+      if (descriptors) NativeObject.defineProperties(inst, descriptors);
+      return inst;
+    }
+    return NativeObject.create(proto, descriptors);
+  };
+  sandbox.Object = new Proxy(NativeObject, {
+    get(t, p, recv) {
+      if (p === 'create') return patchedCreate;
+      const v = Reflect.get(t, p, t);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
+  markNative(patchedCreate, 'create');
   sandbox.location = {
     href: pageUrl,
     protocol: u.protocol,
@@ -854,6 +927,20 @@ function buildEnvironment(pageUrl, ua, log) {
     return pn === 'FormData' || typeof b.append === 'function';
   }
 
+  function dumpFormDataMystery(b) {
+    const d = Object.getOwnPropertyDescriptor(b, 'append');
+    log('FD mystery: desc=', JSON.stringify({ writable: d?.writable, hasGet: !!d?.get, hasValue: !!d?.value }));
+    if (d && d.value) {
+      log('FD mystery append src:', String(d.value).slice(0, 400));
+      try { log('FD mystery append native-looking?', nativeLooking.has(d.value)); } catch {}
+    }
+    let p = Object.getPrototypeOf(b), depth = 0;
+    while (p && depth < 4) {
+      log(`FD mystery proto[${depth}]:`, p.constructor?.name, 'ownKeys=', JSON.stringify(Object.getOwnPropertyNames(p).slice(0, 12)));
+      p = Object.getPrototypeOf(p); depth++;
+    }
+  }
+
   function findBackingEntries(wrapper) {
     if (Array.isArray(wrapper._entries) && wrapper._entries.length) return wrapper._entries;
     const s = fdSlots.get(wrapper);
@@ -869,10 +956,24 @@ function buildEnvironment(pageUrl, ua, log) {
     if (looksLikeFormData(bodyData)) {
       const entries = findBackingEntries(bodyData);
       log('formData serialize: entries =', JSON.stringify(entries.map(e => [e[0], typeof e[1]])));
+      const syms = Object.getOwnPropertySymbols(bodyData);
+      for (const sym of syms) {
+        try {
+          const v = bodyData[sym];
+          log('formData symbol prop:', String(sym.description || sym.toString()), '->', typeof v,
+            v && v._entries ? JSON.stringify(v._entries.map(e => e[0])) : '');
+        } catch (e) {}
+      }
       const s = serializeEntries(entries);
       return { buf: s.buf, formDataContentType: s.contentType };
     }
     if (typeof bodyData === 'string') return { buf: Buffer.from(bodyData, 'utf8') };
+    if (bodyData && typeof bodyData === 'object' && typeof bodyData.byteLength === 'number' && !bodyData._buf) {
+      if (bodyData.buffer && typeof bodyData.buffer.byteLength === 'number') {
+        return { buf: Buffer.from(bodyData.buffer, bodyData.byteOffset ?? 0, bodyData.byteLength) };
+      }
+      return { buf: Buffer.from(bodyData) };
+    }
     if (bodyData instanceof ArrayBuffer) return { buf: Buffer.from(bodyData) };
     if (ArrayBuffer.isView(bodyData)) return { buf: Buffer.from(bodyData.buffer, bodyData.byteOffset, bodyData.byteLength) };
     if (bodyData && bodyData._buf) return { buf: Buffer.from(bodyData._buf) };
@@ -965,6 +1066,31 @@ async function runChallengeScript(challengeJs, pageUrl, opts = {}) {
     if (debug && e.stack) log(e.stack.split('\n').slice(0, 6).join('\n'));
   }
   sandbox.document.currentScript = null;
+
+  if (debug) {
+    try {
+      const probe = vm.runInContext(`
+        (() => {
+          const out = {};
+          try {
+            out.typeofFD = typeof FormData;
+            out.name = FormData && FormData.name;
+            out.str = String(FormData).slice(0, 60);
+            out.protoCtor = Object.getPrototypeOf(FormData.prototype || {}).constructor?.name;
+            out.gopn = Object.getOwnPropertyNames(FormData.prototype).slice(0, 14);
+            out.tsc = Object.prototype.toString.call(FormData.prototype);
+            const f = new FormData();
+            out.ctorOk = true;
+            f.append("k", "v");
+            out.roundtrip = f.get ? f.get("k") : "(no get)";
+            out.otsc2 = Object.prototype.toString.call(f);
+          } catch (e) { out.err = String(e); }
+          return JSON.stringify(out);
+        })()
+      `, ctx);
+      log('VM FormData probe:', probe);
+    } catch (e) { log('probe failed:', e.message); }
+  }
 
   setTimeout(() => fireListeners(docListeners, 'DOMContentLoaded'), 30);
   setTimeout(() => fireListeners(winListeners, 'DOMContentLoaded'), 40);

@@ -1,12 +1,14 @@
 # awswafsolve
 
-A dependency-free Node.js attempt to solve AWS WAF JS challenges (the
-`aws-waf-token` cookie) without a real browser, by executing Goodreads' own
-obfuscated `challenge.js` inside a hand-built fake browser environment.
+A dependency-free Node.js **AWS WAF challenge solver** — mints real
+`aws-waf-token` cookies without a browser, by executing Goodreads' own
+obfuscated `challenge.js` inside a hand-built fake browser environment
+running in `vm.createContext`.
 
-**Current status: research prototype — reaches the token-verification
-endpoint with correct multipart encoding, but the final `solution` payload
-is still not being captured. Details and full journey below.**
+**Status: working, validated end-to-end.** A solver-minted token merged into
+the readgood cookie jar turns Goodreads' fake-404 write rejection back into
+`200 {"updatedAt":...,"currentPosition":...}`. Verified against production
+Goodreads on 2026-08-24.
 
 ## Why this exists
 
@@ -71,6 +73,13 @@ node test_env.js
 
 # verbose internals:
 DEBUG=1 node waf-solver.js ...
+
+# refresh readgood's cookie jar with a solver-minted token:
+node refresh-readgood.js
+CHALLENGE_JS=challenge.js CHALLENGE_URL='...' node refresh-readgood.js
+
+# end-to-end proof: solve + authenticated write probe (no-op % write):
+CHALLENGE_JS=... CHALLENGE_URL=... node verify_e2e.js
 ```
 
 Library use:
@@ -128,51 +137,74 @@ property-access traps). Iteration log:
 | 4 | Worker eval fails: `[object Object]` as source | duplicate `Blob:` key in sandbox literal — old no-op stub shadowed the real one | removed stale stub |
 | 5 | Probe worker returns `{"hc":8}` — missing `pl` | worker-scoped `navigator.platform` undefined | enriched worker navigator |
 | 6 | After probe: `new Blob([ArrayBuffer], octet-stream)` then silence | Blob API conformance check — stub lacked `.arrayBuffer()/.text()/.slice()` | real Blob semantics (byte buffers, text/arrayBuffer/slice/stream) + working FileReader |
-| 7 | `POST mp_verify` → 400 *"Invalid boundary"* | their FormData serialized as `[object Object]` string | discovered their FormData instances are built via **`Object.create(FormData.prototype)`** + `Object.defineProperty(fd,'append',…)` — constructor AND accessor setters are bypassed; data lives in closure slots |
+| 7 | `POST mp_verify` → 400 *"Invalid boundary"* | their FormData serialized as `[object Object]` string | real `FormData` class + multipart serializer (boundary, binary parts) |
+| 8 | mp_verify → 400 *"Invalid request"*; fd.append is literally `() => {}` | **the ghost stub**: a leftover duplicate `FormData: function(){this.append=()=>{}}` key later in the sandbox literal silently overrode the real class (last-key-wins) — and the non-writable freeze then *locked the stub in* | deleted the stale key; audited all sandbox keys for duplicates |
+| 9 | Still empty entries after fix #8 | two more layers: (a) their ArrayBuffer came from the **vm realm**, so host `instanceof` checks misrouted it to `String()` coercion — a "20-byte" blob that was really `[object ArrayBuffer]`.length; (b) prototype methods needed lazy `_entries` init for delegation, plus cross-realm-safe byte handling everywhere | duck-typed byteLength handling in Blob/toBuffer; lazy-init methods; Symbol.toStringTag brands; native-looking `Function.prototype.toString`; `Object.create(FormData.prototype)` interception |
+| 10 | **Success.** PoW completes, `mp_verify` accepted, token minted and written to cookie; solver even runs their token-refresh loop (`telemetry` POST with `existing_token` → fresh token) indefinitely | — | validated against production: merged token → authenticated write → `200 OK` |
 
 Phase 2 ended with correct multipart envelopes reaching `mp_verify`
 (server moved from *"Invalid boundary"* to `{"code":400,"message":"Invalid
 request"}` — format accepted, payload missing).
 
-### Phase 3 — where it currently stands
+### Phase 3 — the ghost in the sandbox
 
-Their capability check apparently wraps/replaces FormData with a closure-
-based shim whose storage is unreachable from outside (no constructor call to
-intercept, `defineProperty` bypasses setter traps, non-writable-global lock
-tried without effect). The `solution` field therefore serializes empty.
+Iteration 8 deserves its own paragraph because it consumed the most time and
+is the most instructive: after adding a real FormData class, probes still saw
+`function () { this.append = () => {} }` as the global. That string exists
+nowhere in challenge.js — it was **our own abandoned stub from an early
+edit**, left behind as a duplicate key in the sandbox literal where
+last-key-wins made it clobber the real class. Every "their anti-tamper decoy"
+theory built on top of that observation was wrong; the adversary we were
+fighting for an hour was ourselves. (The freeze added to fix it then locked
+the stub in, compounding the joke.) Lesson recorded: audit duplicate object
+keys *first* when injected globals misbehave.
 
-Candidate next moves (roughly in order of promise):
+Real findings that did hold up:
+- Their ArrayBuffer/TypedArray instances come from the **vm realm**;
+  host-realm `instanceof` fails, so all binary plumbing must duck-type on
+  `byteLength`/`buffer`.
+- `Function.prototype.toString` nativeness and `Symbol.toStringTag` brands
+  are worth faking regardless (`[object FormData]` etc.).
+- After success the script keeps running a **token refresh loop**: POST
+  `/telemetry` with `existing_token`, receive rotated token, rewrite cookie.
+  Our solver can ride that loop indefinitely.
 
-1. **Intercept `Object.create`** inside the vm when the prototype is
-   `FormData.prototype` and substitute a real capturing instance.
-2. **Proxy the prototype object itself** so `defineProperty(fd, …)` with
-   proto-originated descriptors can be observed (requires making the
-   prototype a Proxy before eval).
-3. Let their wrapper keep its slots but find where the *serialized* body is
-   produced for native fetch — patch at Response/body-consumption time.
-4. Compare against a fresh capture (the analyzed challenge.js may already be
-   one generation behind; ids rotate).
+### Phase 4 — validation
+
+`verify_e2e.js`: solve → merge token into readgood's jar → read current
+progress → no-op write probe → **HTTP 200** with
+`{"updatedAt":...,"currentPosition":80,"positionType":"percent"}`.
+Then a real `readgood set pendulum 81` through the refreshed jar succeeded,
+confirming the integration outside the test harness.
 
 ## Files
 
 - `waf-solver.js` — solver library + CLI (pure Node stdlib, zero deps)
 - `test_env.js` — synthetic fingerprinting harness validating the sandbox
   end-to-end (canvas → PoW loop → XHR → cookie capture) in <1 s
+- `verify_e2e.js` — solve → merge token → authenticated no-op write probe
+  against production Goodreads
+- `refresh-readgood.js` — mint + merge a fresh token into readgood's config
 - `README.md` — this document
 
-Environment faked today includes: window/document (+cookie jar capture),
-navigator (page & worker scopes), screen, location/history, localStorage /
-sessionStorage, performance, crypto.getRandomValues/subtle, canvas 2D +
-WebGL stubs, fetch/XHR with binary bodies and multipart serialization,
-Blob/File/FileReader, Workers via blob URLs on nested vm contexts, timers +
-requestAnimationFrame, event listener registries with lifecycle firing.
+Environment faked today includes: window/document (+cookie jar capture,
+lifecycle events, listener registries), navigator (page & worker scopes),
+screen, location/history, localStorage/sessionStorage, performance, crypto
+(getRandomValues/subtle), canvas 2D + WebGL stubs, fetch/XHR with binary and
+multipart bodies (cross-realm-safe), Blob/File/FileReader with full
+semantics, Workers via blob URLs on nested vm contexts, timers +
+requestAnimationFrame, window.chrome and friends.
 
 ## Honest assessment
 
-The plumbing works and taught us the challenge's full anatomy (probe worker
-→ Blob conformance → cookie scan → multipart mp_verify + report telemetry).
-The remaining blocker is one deliberate anti-tamper layer around FormData.
-AWS rotates these scripts; any fix must expect drift. For reliable unattended
-operation today, the puppeteer fallback (~40 lines, see readgood session
-notes) remains the pragmatic choice; this project is the path toward not
-needing it.
+The solver works today against production Goodreads. Expect drift: AWS
+rotates challenge.js regularly, so individual probes may need re-tuning; the
+architecture (run their script, fake the environment, harvest the cookie)
+survives drift better than any static reimplementation. Operational notes:
+
+- The saved `challenge.js`/URL pair is deployment-specific (`ea457862827c…`
+  ids). When tokens stop validating, capture a fresh 202 challenge page once
+  (any browser, or wait until Goodreads' behavioral rules issue one) and
+  feed it via `CHALLENGE_JS`/`--file`.
+- Tokens appear bound to IP + UA class; reuse both when presenting one.
+- The refresh loop means one solve can serve many requests until expiry.
