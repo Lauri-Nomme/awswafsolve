@@ -1155,9 +1155,9 @@ async function solveForSite(urlToProtect, opts = {}) {
     },
   });
   const challenged = r.headers['x-amzn-waf-action'] === 'challenge' || r.status === 202 ||
-    /challenge\.js|awsWaf|gokuProps/i.test(r.body);
+    /challenge\.js|awsWaf|gokuProps/i.test(r.text);
   if (!challenged) return { challenged: false, status: r.status, token: null };
-  const solved = await solveFromHtml(r.body, urlToProtect, opts);
+  const solved = await solveFromHtml(r.text, urlToProtect, opts);
   return { challenged: true, status: r.status, ...solved };
 }
 
